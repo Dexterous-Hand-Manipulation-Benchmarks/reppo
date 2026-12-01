@@ -1,3 +1,4 @@
+import functools
 import logging
 import time
 import math
@@ -746,7 +747,7 @@ def make_train_fn(
         return train_state, update_metrics
 
     def train_fn(key: PRNGKey, cfg: ReppoConfig) -> tuple[SACTrainState, dict]:
-        def train_eval_step(key, train_state):
+        def train_eval_step(key, train_state, chunk_length):
             def train_step(
                 state: SACTrainState, key: PRNGKey
             ) -> tuple[SACTrainState, dict[str, jax.Array]]:
@@ -760,13 +761,10 @@ def make_train_fn(
                 return state, metrics
 
             train_key, eval_key = jax.random.split(key)
-            eval_interval = int(
-                (cfg.total_time_steps / (cfg.num_steps * cfg.num_envs)) // cfg.num_eval
-            )
             train_state, train_metrics = jax.lax.scan(
                 f=train_step,
                 init=train_state,
-                xs=jax.random.split(train_key, eval_interval),
+                xs=jax.random.split(train_key, chunk_length),
             )
             train_metrics = jax.tree.map(lambda x: x[-1], train_metrics)
             policy = make_policy(train_state)
@@ -806,28 +804,44 @@ def make_train_fn(
             return train_state, metrics
 
         def loop_body(
-            train_state: SACTrainState, key: PRNGKey
+            train_state: SACTrainState, key: PRNGKey, chunk_length: int
         ) -> tuple[SACTrainState, dict]:
             key, subkey = jax.random.split(key)
-            train_state, metrics = jax.vmap(train_eval_step)(
-                jax.random.split(subkey, num_seeds), train_state
-            )
+            train_state, metrics = jax.vmap(
+                functools.partial(train_eval_step, chunk_length=chunk_length)
+            )(jax.random.split(subkey, num_seeds), train_state)
             jax.debug.callback(log_callback, train_state, metrics)
             return train_state, metrics
 
-        eval_interval = int(
-            (cfg.total_time_steps / (cfg.num_steps * cfg.num_envs)) // cfg.num_eval
-        )
         num_train_steps = cfg.total_time_steps // (cfg.num_steps * cfg.num_envs)
-        num_iterations = num_train_steps // eval_interval + int(
-            num_train_steps % eval_interval != 0
-        )
+        eval_interval = num_train_steps // cfg.num_eval
+        if eval_interval == 0:
+            raise ValueError(
+                f"total_time_steps={cfg.total_time_steps} gives {num_train_steps} training iterations of "
+                f"num_steps * num_envs = {cfg.num_steps * cfg.num_envs} env steps, fewer than num_eval="
+                f"{cfg.num_eval} evaluations, so there is no iteration between two evaluations. Lower num_eval "
+                "or raise total_time_steps."
+            )
+        num_full_chunks, last_chunk_length = divmod(num_train_steps, eval_interval)
         key, init_key = jax.random.split(key)
         train_state = jax.vmap(make_init(cfg, env, env_params))(
             jax.random.split(init_key, num_seeds)
         )
-        keys = jax.random.split(key, num_iterations)
-        state, metrics = jax.lax.scan(f=loop_body, init=train_state, xs=keys)
+        keys = jax.random.split(key, num_full_chunks + int(last_chunk_length > 0))
+        state, metrics = jax.lax.scan(
+            f=functools.partial(loop_body, chunk_length=eval_interval),
+            init=train_state,
+            xs=keys[:num_full_chunks],
+        )
+        if last_chunk_length > 0:
+            # lax.scan needs one static length, so a shorter last chunk is a
+            # separate call; the run then trains exactly num_train_steps.
+            state, last_metrics = loop_body(state, keys[-1], last_chunk_length)
+            metrics = jax.tree.map(
+                lambda chunks, last: jnp.concatenate([chunks, last[None]]),
+                metrics,
+                last_metrics,
+            )
         return state, metrics
 
     return train_fn
