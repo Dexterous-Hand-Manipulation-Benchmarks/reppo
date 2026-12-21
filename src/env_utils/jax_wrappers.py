@@ -532,6 +532,7 @@ class DexmachinaGymnaxWrapper(Environment):
         self.obs_dim = env.num_obs
         self.action_dim = env.num_actions
         self.state_dim = getattr(env, "num_states", self.obs_dim)
+        self.device = torch.device(env.device)
 
         self._clip_obs = clip_obs
         self._clip_actions = clip_actions
@@ -601,9 +602,9 @@ class DexmachinaGymnaxWrapper(Environment):
         # before JAX takes over and locks the GPU context.
         print("Warming up Genesis and PyTorch kernels...")
         self.env.reset()
-        dummy_actions = torch.zeros((self.num_envs, self.action_dim), device='cuda:0')
+        dummy_actions = torch.zeros((self.num_envs, self.action_dim), device=self.device)
         self.env.step(dummy_actions)
-        torch.cuda.synchronize()
+        self._synchronize()
         print("Genesis warmup complete!")
 
         # extras["log"] is populated now, so the forwarded key set can be read
@@ -616,6 +617,11 @@ class DexmachinaGymnaxWrapper(Environment):
     # ---------------------------------------------------------
     # HOST FUNCTIONS (Run standard PyTorch + DLPack outside JIT)
     # ---------------------------------------------------------
+    def _synchronize(self):
+        # JAX reads the tensors through DLPack without a copy, so the CUDA kernels writing them must have finished.
+        if self.device.type == "cuda":
+            torch.cuda.synchronize(self.device)
+
     def _host_reset(self):
         obs_dict, _ = self.env.reset()
         obs, critic_obs = self._process_obs(obs_dict)
@@ -624,7 +630,7 @@ class DexmachinaGymnaxWrapper(Environment):
         if critic_obs is None:
             critic_obs = obs
             
-        torch.cuda.synchronize()
+        self._synchronize()
         return torch_to_jax(obs), torch_to_jax(critic_obs)
 
     def _host_step(self, actions_jax):
@@ -681,21 +687,21 @@ class DexmachinaGymnaxWrapper(Environment):
             critic_obs = obs
 
         if rew is None:
-            rew = torch.zeros(self.num_envs, dtype=torch.float32, device='cuda:0')
+            rew = torch.zeros(self.num_envs, dtype=torch.float32, device=self.device)
         elif not isinstance(rew, torch.Tensor):
-            rew = torch.tensor(rew, dtype=torch.float32, device='cuda:0')
+            rew = torch.tensor(rew, dtype=torch.float32, device=self.device)
 
         if terminated is None:
-            terminated = torch.zeros(self.num_envs, dtype=torch.bool, device='cuda:0')
+            terminated = torch.zeros(self.num_envs, dtype=torch.bool, device=self.device)
         elif not isinstance(terminated, torch.Tensor):
-            terminated = torch.tensor(terminated, dtype=torch.bool, device='cuda:0')
+            terminated = torch.tensor(terminated, dtype=torch.bool, device=self.device)
         else:
             terminated = terminated.to(torch.bool)
 
         if truncated is None:
-            truncated = torch.zeros(self.num_envs, dtype=torch.bool, device='cuda:0')
+            truncated = torch.zeros(self.num_envs, dtype=torch.bool, device=self.device)
         elif not isinstance(truncated, torch.Tensor):
-            truncated = torch.tensor(truncated, dtype=torch.bool, device='cuda:0')
+            truncated = torch.tensor(truncated, dtype=torch.bool, device=self.device)
         else:
             truncated = truncated.to(torch.bool)
 
@@ -710,13 +716,13 @@ class DexmachinaGymnaxWrapper(Environment):
         for key in self.extra_log_keys:
             val = log.get(key, None)
             if val is None:
-                col = torch.zeros(self.num_envs, dtype=torch.float32, device='cuda:0')
+                col = torch.zeros(self.num_envs, dtype=torch.float32, device=self.device)
             elif isinstance(val, torch.Tensor):
                 val = val.to(torch.float32)
                 if val.ndim > 0 and val.shape[0] != self.num_envs:
                     # shape changed since discovery -- log zeros rather than
                     # crashing the whole run inside an io_callback
-                    col = torch.zeros(self.num_envs, dtype=torch.float32, device='cuda:0')
+                    col = torch.zeros(self.num_envs, dtype=torch.float32, device=self.device)
                     extra_cols.append(col)
                     continue
                 if val.ndim > 1 and val.shape[0] == self.num_envs:
@@ -726,13 +732,13 @@ class DexmachinaGymnaxWrapper(Environment):
                 else:
                     col = val.reshape(self.num_envs)
             else:
-                col = torch.full((self.num_envs,), float(val), dtype=torch.float32, device='cuda:0')
+                col = torch.full((self.num_envs,), float(val), dtype=torch.float32, device=self.device)
             extra_cols.append(col)
         extra_metrics = torch.stack(extra_cols, dim=-1)
 
         done, truncation = dexmachina_episode_end_flags(terminated, truncated)
 
-        torch.cuda.synchronize()
+        self._synchronize()
 
         return (
             torch_to_jax(obs),
@@ -881,6 +887,9 @@ class DexmachinaGymnaxWrapper(Environment):
 
 _GENESIS_INITIALIZED = False
 
+# Genesis' GPU backend runs on the first visible GPU; pick another GPU with CUDA_VISIBLE_DEVICES.
+DEXMACHINA_DEVICES = ("cpu", "cuda", "cuda:0")
+
 
 def dexmachina_episode_end_flags(terminated, truncated):
     """(done, truncation) for REPPO from DexMachina's reset flags: every episode end is terminal.
@@ -896,7 +905,16 @@ def dexmachina_episode_end_flags(terminated, truncated):
     return done, torch.zeros_like(done, dtype=torch.float32)
 
 
-def _genesis_init_once(seed: int):
+def _genesis_backend(device: str):
+    if device not in DEXMACHINA_DEVICES:
+        raise ValueError(
+            f"env.device={device!r} is not supported for DexMachina; use one of {DEXMACHINA_DEVICES}. "
+            "Genesis' GPU backend always runs on the first visible GPU: select another one with CUDA_VISIBLE_DEVICES."
+        )
+    return gs.cpu if device == "cpu" else gs.gpu
+
+
+def _genesis_init_once(seed: int, backend):
     """gs.init() is process-global and raises if called twice.
 
     make_dexmachina_env() is now called more than once per process (a training
@@ -905,7 +923,7 @@ def _genesis_init_once(seed: int):
     global _GENESIS_INITIALIZED
     if _GENESIS_INITIALIZED:
         return
-    gs.init(backend=gs.gpu, logging_level="warning", seed=seed)  # also seeds random / numpy / torch
+    gs.init(backend=backend, logging_level="warning", seed=seed)  # also seeds random / numpy / torch
     _GENESIS_INITIALIZED = True
 
 
@@ -930,7 +948,8 @@ def make_dexmachina_env(cfg_env, cfg_hyperparameters, eval_mode=False, num_envs=
     dynamics more closely than removing them.
     """
     _ = jax.devices()
-    _genesis_init_once(seed)
+    device = cfg_env.device
+    _genesis_init_once(seed, _genesis_backend(device))
     
     env_dict = OmegaConf.to_container(cfg_env, resolve=True)
     parser = get_common_argparser()
@@ -968,7 +987,7 @@ def make_dexmachina_env(cfg_env, cfg_hyperparameters, eval_mode=False, num_envs=
             for sub_k, sub_v in value.items():
                 setattr(fake_args, sub_k, sub_v)
 
-    env_kwargs = get_all_env_cfg(fake_args, device='cuda:0')
+    env_kwargs = get_all_env_cfg(fake_args, device=device)
 
     for key, value in env_dict.items():
         if isinstance(value, dict) and isinstance(env_kwargs.get(key), dict):
