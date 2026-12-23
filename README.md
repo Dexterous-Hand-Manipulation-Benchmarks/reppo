@@ -38,6 +38,16 @@ pip install -e .
 >  To provide a level comparison with prior work, we depend on the FastTD3 for of mujoco_playground. As soon as proper terminal state observation handling is merged into the main repository, we will update our dependencies.
 
 
+### Dexterous manipulation: DexMachina and DexJoCo-X
+
+`--config-name reppo_dexmachina` and `--config-name reppo_dexjoco` train on two simulators that run outside JAX, through
+host callbacks. They are not dependencies of this repository, and nothing imports them for the other environments:
+Genesis (DexMachina) pins a MuJoCo version that mujoco_playground does not accept, so an environment with both needs
+version overrides. [dexhand-bench](https://github.com/Dexterous-Hand-Manipulation-Benchmarks/dexhand-bench) sets one up.
+
+These runs are not evaluated during training; `python -m src.jaxrl.eval_dexmachina --run-dir <run>` and
+`python -m src.jaxrl.eval_dexjoco --run-dir <run>` score their checkpoints afterwards.
+
 ## Running Experiments
 
 The main code for the algorithm is in `src/jaxrl/reppo.py` and `src/torchrl/reppo.py` respectively.
