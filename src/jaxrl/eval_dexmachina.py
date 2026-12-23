@@ -13,14 +13,9 @@ run at once as benchmark/*, and the learning curve after the last episode as ben
 """
 import argparse
 import json
-import re
-from collections.abc import Callable
 from pathlib import Path
-from typing import NamedTuple
 
-import jax  # before Genesis: importing jaxlib after taichi can crash the interpreter
-import jax.numpy as jnp
-import torch
+import jax  # noqa: F401  before Genesis: importing jaxlib after taichi can crash the interpreter
 import wandb
 from dexmachina.envs.evaluation import (
     BENCHMARK_PREFIX,
@@ -34,12 +29,18 @@ from dexmachina.envs.evaluation import (
 )
 from dexmachina.envs.factory import make_eval_env, task_hash
 from dexmachina.envs.run_spec import load_run_spec
-from flax import nnx
 from genesis.utils import set_random_seed
 
-from src.env_utils.dexmachina_env import init_genesis, iterations_to_reach, jax_to_torch, synchronize, torch_to_jax
-from src.env_utils.jax_wrappers import MAX_ACTION, normalize
-from src.jaxrl.checkpoints import FINAL_CHECKPOINT, checkpoint_dir, make_checkpointer
+from src.env_utils.dexmachina_env import init_genesis, iterations_to_reach
+from src.jaxrl.checkpoints import (
+    CURVE,
+    DIAGNOSTIC,
+    FINAL_CHECKPOINT,
+    REPORTED,
+    RESULT_FILENAME,
+    SHORT_SHA_LENGTH,
+    checkpoint_dir,
+)
 from src.jaxrl.provenance import (
     CONFIG_FILENAME,
     PROVENANCE_FILENAME,
@@ -47,94 +48,12 @@ from src.jaxrl.provenance import (
     process_record,
     read_wandb_run,
 )
-from src.networks.jax_models import SACActorNetworks
+from src.jaxrl.trained_policy import Checkpoint, deterministic_policy, earlier_checkpoints, load_checkpoint
 
-SHORT_SHA_LENGTH = 12
-RESULT_FILENAME = "{kind}_{checkpoint}_{sha}.json"
 TRAJECTORY_FILENAME = "{kind}_trajectory_{checkpoint}_{sha}.npz"
-# File name prefixes: the reported score, points of the learning curve, scores of a run that cannot be reported, and
-# scores taken while the run was still training.
-REPORTED, CURVE, DIAGNOSTIC, MIDRUN = "benchmark", "curve", "diagnostic", "midrun"
+MIDRUN = "midrun"  # the kind of a score taken while the run was still training
 # The learning curve's keys in W&B: under the benchmark's own keys, the best of its points could be read as the score.
 CURVE_PREFIX = f"{BENCHMARK_PREFIX}_curve"
-
-
-class Checkpoint(NamedTuple):
-    actor: SACActorNetworks
-    obs_mean: jax.Array | None  # None: the run did not normalise observations
-    obs_var: jax.Array | None
-    env_steps: int
-    iteration: int
-
-
-def _without_value_leaves(tree: dict) -> dict:
-    """Orbax stores an nnx.Param as {"value": array}; nnx's pure dicts have the array itself."""
-    return tree["value"] if set(tree) == {"value"} else {key: _without_value_leaves(sub) for key, sub in tree.items()}
-
-
-def load_checkpoint(path: Path, hyperparameters: dict) -> Checkpoint:
-    """The actor and its observation statistics, without the leading num_seeds=1 axis of the training state."""
-    if not path.is_dir():
-        raise FileNotFoundError(f"checkpoint {path} does not exist.")
-    state = jax.tree.map(lambda x: x[0], make_checkpointer().restore(path))
-    weights = _without_value_leaves(state["actor"]["params"])
-    kernel = weights["actor_module"]["input_layer"]["layers"]["0"]["kernel"]
-    outputs = weights["actor_module"]["output_layer"]["layers"]["0"]["kernel"].shape[1]
-    actor = SACActorNetworks(
-        obs_dim=kernel.shape[0],
-        action_dim=outputs // 2,  # mean and log std
-        hidden_dim=hyperparameters["actor_hidden_dim"],
-        ent_start=hyperparameters["ent_start"],
-        kl_start=hyperparameters["kl_start"],
-        use_norm=hyperparameters["use_actor_norm"],
-        layers=hyperparameters["num_actor_layers"],
-        use_skip=hyperparameters["use_actor_skip"],
-        rngs=nnx.Rngs(0),
-    )
-    graphdef, params = nnx.split(actor)
-    expected, saved = (jax.tree.map(jnp.shape, tree) for tree in (params.to_pure_dict(), weights))
-    if _string_keys(expected) != saved:
-        raise ValueError(
-            f"{path} does not hold the actor that the run's {CONFIG_FILENAME} describes: the weights' names or shapes "
-            "differ, so some of them would keep their random initial values. The checkpoint belongs to another run."
-        )
-    params.replace_by_pure_dict(weights)
-    statistics = state["last_env_state"] if hyperparameters["normalize_env"] else {"mean": None, "var": None}
-    return Checkpoint(
-        actor=nnx.merge(graphdef, params),
-        obs_mean=statistics["mean"],
-        obs_var=statistics["var"],
-        env_steps=int(state["time_steps"]),
-        iteration=int(state["iteration"]),
-    )
-
-
-def _string_keys(tree):
-    return {str(key): _string_keys(sub) for key, sub in tree.items()} if isinstance(tree, dict) else tree
-
-
-def deterministic_policy(checkpoint: Checkpoint) -> Callable[[torch.Tensor], torch.Tensor]:
-    """The tanh of the mean action on observations normalised with the checkpoint's frozen statistics."""
-    graphdef, params = nnx.split(checkpoint.actor)
-
-    @jax.jit
-    def act(params, obs):
-        if checkpoint.obs_mean is not None:
-            obs = normalize(obs, checkpoint.obs_mean, checkpoint.obs_var)
-        return jnp.clip(nnx.merge(graphdef, params).det_action(obs), -MAX_ACTION, MAX_ACTION)
-
-    def policy(obs: torch.Tensor) -> torch.Tensor:
-        synchronize(obs.device)
-        return jax_to_torch(act(params, torch_to_jax(obs)).block_until_ready())
-
-    return policy
-
-
-def _earlier_checkpoints(directory: Path, env_steps: int) -> list[str]:
-    """The step checkpoints before `env_steps`, ascending; the one at the end of training is the final checkpoint."""
-    matches = [re.fullmatch(r"checkpoint_seed_\d+_step_(\d+)", path.name) for path in directory.iterdir()]
-    earlier = [(int(match[1]), match[0]) for match in matches if match and int(match[1]) < env_steps]
-    return [name for _, name in sorted(earlier)]
 
 
 def _reasons(cfg: dict, spec, final: Checkpoint, trained: dict, now: dict) -> list[str]:
@@ -193,7 +112,7 @@ def evaluate_run(
     checkpoints = {first: load_checkpoint(directory / first, hyper)}
     names = [first]
     if only is None:
-        names += _earlier_checkpoints(directory, checkpoints[final].env_steps)
+        names += earlier_checkpoints(directory, checkpoints[final].env_steps)
         checkpoints.update({name: load_checkpoint(directory / name, hyper) for name in names[1:]})
     if only is not None:
         kinds = {only: MIDRUN}

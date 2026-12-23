@@ -5,23 +5,17 @@ every other env setting is fixed there. Training steps go through dexmachina's `
 scored afterwards by `src.jaxrl.eval_dexmachina`.
 """
 import random
-from typing import Dict
 
 import jax  # before Genesis: importing jaxlib after taichi can crash the interpreter
 
 import genesis as gs
-import gymnax
-import jax.numpy as jnp
 import numpy as np
 import torch
 from dexmachina.envs.benchmark_task import RunChoices, benchmark_spec
 from dexmachina.envs.spec import EnvSpec
 from dexmachina.envs.vec_env import DexMachinaVecEnv
-from flax import struct
-from gymnax.environments.environment import Environment
-from gymnax.environments.spaces import Box
-from jax.dlpack import from_dlpack as jax_from_dlpack, to_dlpack as jax_to_dlpack
-from torch.utils.dlpack import from_dlpack as pt_from_dlpack, to_dlpack as pt_to_dlpack
+
+from src.env_utils.torch_vec_env import TorchVecEnvWrapper, synchronize
 
 # Genesis' GPU backend runs on the first visible GPU; pick another GPU with CUDA_VISIBLE_DEVICES.
 DEXMACHINA_DEVICES = ("cpu", "cuda", "cuda:0")
@@ -33,25 +27,6 @@ DEX_LOG_KEY_BLOCKLIST = frozenset({"episode_rew"})
 ENV_CONFIG_KEYS = frozenset({"type", "name", "device", "hand", "clip", "online_eval", "reward_scaling", "vmin", "vmax"})
 
 _GENESIS_INITIALIZED = False
-
-
-# --- Zero-Copy DLPack Memory Converters ---
-def torch_to_jax(pt_tensor: torch.Tensor) -> jax.Array:
-    """Converts a PyTorch GPU Tensor to a JAX GPU Array without copying memory."""
-    if not pt_tensor.is_contiguous():
-        pt_tensor = pt_tensor.contiguous()
-    return jax_from_dlpack(pt_to_dlpack(pt_tensor))
-
-
-def jax_to_torch(jax_array: jax.Array) -> torch.Tensor:
-    """Converts a JAX GPU Array to a PyTorch GPU Tensor without copying memory."""
-    return pt_from_dlpack(jax_to_dlpack(jax_array))
-
-
-def synchronize(device: torch.device):
-    # JAX reads the tensors through DLPack without a copy, so the CUDA kernels writing them must have finished.
-    if device.type == "cuda":
-        torch.cuda.synchronize(device)
 
 
 def _log_shape(value) -> tuple[int, ...] | None:
@@ -68,26 +43,13 @@ def _per_env_column(value, num_envs: int, device: torch.device) -> torch.Tensor:
     return torch.full((num_envs,), float(value), dtype=torch.float32, device=device)
 
 
-@struct.dataclass
-class DexmachinaState:
-    time: jnp.ndarray
-    truncated: jnp.ndarray  # Added for NormalizeVec wrapper
-    info: Dict[str, jnp.ndarray]
-
-
-class DexmachinaGymnaxWrapper(Environment):
+class DexmachinaGymnaxWrapper(TorchVecEnvWrapper):
     """Adapts a `DexMachinaVecEnv` for JAX/Gymnax pipelines. The object's assistive gains follow the env's own clock."""
 
     def __init__(self, vec_env: DexMachinaVecEnv, seed: int):
-        super().__init__()
-        self.env = vec_env
-        self.spec = vec_env.spec
-        self.num_envs = vec_env.num_envs
-        self.device = torch.device(vec_env.device)
         base_env = vec_env.env
-        self.obs_dim = base_env.obs_dim
-        self.action_dim = base_env.action_dim
-        self.max_episode_steps = int(base_env.max_episode_length)
+        super().__init__(vec_env, base_env.obs_dim, base_env.action_dim, base_env.max_episode_length)
+        self.spec = vec_env.spec
 
         # Force Genesis to compile its physics kernels on the main thread
         # before JAX takes over and locks the GPU context.
@@ -118,24 +80,12 @@ class DexmachinaGymnaxWrapper(Environment):
         # from the run seed. REPPO's own randomness comes from JAX keys.
         seed_global_rngs(seed)
 
-    # ---------------------------------------------------------
-    # HOST FUNCTIONS (Run standard PyTorch + DLPack outside JIT)
-    # ---------------------------------------------------------
-    def _host_reset(self):
-        obs, _ = self.env.reset()
-        synchronize(self.device)
-        return torch_to_jax(obs)
-
     def _host_step(self, actions_jax):
         # The env only ever updates this dict, so an entry it stopped writing would keep its last value.
         self.env.env.extras["log"] = {}
-        obs, reward, terminated, truncated, info = self.env.step(jax_to_torch(actions_jax))
-        if not torch.isfinite(reward).all():
-            bad = (~torch.isfinite(reward)).nonzero().flatten().tolist()
-            raise ValueError(
-                f"DexMachina returned a non-finite reward for envs {bad[:10]} ({len(bad)} in total). It replaces the "
-                "reward of an env with NaN physics by -1, so this is a new failure: check the reward terms."
-            )
+        return super()._host_step(actions_jax)
+
+    def _log_columns(self, info) -> list[torch.Tensor]:
         log = info["log"]
         changed = [key for key, shape in self._log_shapes.items() if _log_shape(log.get(key)) != shape]
         if changed:
@@ -144,68 +94,7 @@ class DexmachinaGymnaxWrapper(Environment):
                 f"DexMachina's log no longer has the shapes of the warm-up step ({found}; None: missing or not a "
                 "number). Logging zeros instead would look like a measurement. Find out why dexmachina's log changed."
             )
-        columns = [_per_env_column(log[key], self.num_envs, self.device) for key in self.extra_log_keys]
-        done = terminated | truncated
-        # A time limit that is not part of the task. The benchmark task has none: the clip end is its real end.
-        truncation = (truncated & ~terminated).to(torch.float32)
-        metrics = torch.stack(columns, dim=-1)
-        synchronize(self.device)
-        return tuple(torch_to_jax(x) for x in (obs, reward, done, truncation, metrics))
-
-    # ---------------------------------------------------------
-    # JAX FUNCTIONS (JIT-Safe Callbacks)
-    # ---------------------------------------------------------
-    def reset(self, key, params=None):
-        """JIT-safe reset using io_callback."""
-        obs = jax.experimental.io_callback(
-            self._host_reset, jax.ShapeDtypeStruct((self.num_envs, self.obs_dim), jnp.float32)
-        )
-        state = DexmachinaState(
-            time=jnp.zeros(self.num_envs, dtype=jnp.float32),
-            truncated=jnp.zeros(self.num_envs, dtype=jnp.float32),
-            info={
-                "steps": jnp.zeros(self.num_envs, dtype=jnp.int32),
-                "truncation": jnp.zeros(self.num_envs, dtype=jnp.float32),
-            },
-        )
-        return obs, obs, state  # the critic sees the policy's observation
-
-    def step(self, key, state, action):
-        """JIT-safe step using io_callback."""
-        result_shapes = (
-            jax.ShapeDtypeStruct((self.num_envs, self.obs_dim), jnp.float32),  # obs
-            jax.ShapeDtypeStruct((self.num_envs,), jnp.float32),  # reward
-            jax.ShapeDtypeStruct((self.num_envs,), jnp.bool_),  # done
-            jax.ShapeDtypeStruct((self.num_envs,), jnp.float32),  # truncation
-            jax.ShapeDtypeStruct((self.num_envs, len(self.extra_log_keys)), jnp.float32),  # log metrics
-        )
-        obs, reward, done, truncation, metrics = jax.experimental.io_callback(self._host_step, result_shapes, action)
-        new_state = DexmachinaState(
-            time=state.time + 1.0,
-            truncated=truncation,
-            info={"steps": state.info["steps"] + 1, "truncation": truncation},
-        )
-        info = {key: metrics[:, i] for i, key in enumerate(self.extra_log_keys)}
-        return obs, obs, new_state, reward, done, info
-
-    @property
-    def default_params(self):
-        return gymnax.EnvParams()
-
-    @property
-    def num_actions(self):
-        return self.action_dim
-
-    @property
-    def num_obs(self):
-        return self.obs_dim
-
-    def action_space(self, params=None):
-        return Box(low=-1.0, high=1.0, shape=(self.action_dim,))
-
-    def observation_space(self, params=None):
-        box = Box(low=-float("inf"), high=float("inf"), shape=(self.obs_dim,))
-        return box, box
+        return [_per_env_column(log[key], self.num_envs, self.device) for key in self.extra_log_keys]
 
 
 def init_genesis(seed: int, device: str):
