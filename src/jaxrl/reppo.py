@@ -18,7 +18,7 @@ from jax import numpy as jnp
 from jax.random import PRNGKey
 from omegaconf import DictConfig, OmegaConf
 
-import os
+from pathlib import Path
 
 try:  # unified W&B logging when run from the dexhand-bench umbrella repo
     from dexhand_bench.wandb_logger import UniversalLogger
@@ -50,6 +50,8 @@ from src.env_utils.jax_wrappers import (
     NormalizeVec,
 )
 from src.jaxrl import utils
+from src.jaxrl.checkpoints import FINAL_CHECKPOINT, STEP_CHECKPOINT, checkpoint_dir, make_checkpointer
+from src.jaxrl.provenance import write_provenance, write_wandb_run
 from src.networks.jax_models import (
     CategoricalCriticNetwork,
     CriticNetwork,
@@ -875,6 +877,7 @@ def run(cfg: DictConfig, trial: optuna.Trial | None) -> float | None:
     """
     sweep_metrics = []
     online_eval = cfg.env.get("online_eval", True)
+
     if trial is not None:
         # Set hyperparameters from the trial
         for name, values in cfg.trial_spec.items():
@@ -889,6 +892,7 @@ def run(cfg: DictConfig, trial: optuna.Trial | None) -> float | None:
 
     if cfg.env.type == "dexmachina":
         # Imported here: the other envs run without dexmachina and Genesis.
+        from dexmachina.envs.run_spec import save_run_spec
         from src.env_utils.dexmachina_env import check_run_settings, make_dexmachina_env
 
         check_run_settings(cfg)
@@ -901,23 +905,14 @@ def run(cfg: DictConfig, trial: optuna.Trial | None) -> float | None:
 
     metric_history = []
 
-    import orbax.checkpoint as ocp
     import absl.logging
 
     absl.logging.set_verbosity(absl.logging.WARNING)
-    
-    ckpt_dir = cfg.get("checkpoint_dir", "checkpoints")
-    if ckpt_dir is None:
-        ckpt_dir = "checkpoints"
-    os.makedirs(ckpt_dir, exist_ok=True)
-    
-    checkpointer = ocp.StandardCheckpointer()
-    
-    # Compatibility patch
-    if not hasattr(jax.monitoring, 'record_scalar'):
-        jax.monitoring.record_scalar = lambda *args, **kwargs: None
-    if not hasattr(jax.monitoring, 'record_event_duration_secs'):
-        jax.monitoring.record_event_duration_secs = lambda *args, **kwargs: None
+
+    run_dir = Path.cwd()
+    ckpt_dir = checkpoint_dir(run_dir, cfg.get("checkpoint_dir"))
+    ckpt_dir.mkdir(parents=True, exist_ok=True)
+    checkpointer = make_checkpointer()
 
     def log_callback(state, metrics):
         metrics["sys_time"] = time.perf_counter()
@@ -949,7 +944,7 @@ def run(cfg: DictConfig, trial: optuna.Trial | None) -> float | None:
         current_step = int(state.time_steps[0].item())
         
         # Append the seed to prevent trials from colliding!
-        ckpt_path = os.path.abspath(os.path.join(ckpt_dir, f"checkpoint_seed_{cfg.seed}_step_{current_step}"))
+        ckpt_path = ckpt_dir / STEP_CHECKPOINT.format(seed=cfg.seed, step=current_step)
 
         # Add force=True so Orbax gracefully overwrites if XLA retries the callback
         checkpointer.save(ckpt_path, state, force=True)
@@ -978,6 +973,11 @@ def run(cfg: DictConfig, trial: optuna.Trial | None) -> float | None:
     else:
         raise ValueError(f"Unknown environment type: {cfg.env.type}")
 
+    # From here on the config is final, and the env's imports have set their precision flags.
+    provenance = write_provenance(run_dir, OmegaConf.to_container(cfg, resolve=True))
+    if cfg.env.type == "dexmachina":
+        save_run_spec(ckpt_dir, env.spec, {})  # the task, for the evaluation of the checkpoints
+
     # build algo config with overrides
 
     train_fn = make_train_fn(
@@ -1004,7 +1004,7 @@ def run(cfg: DictConfig, trial: optuna.Trial | None) -> float | None:
     for i in range(completed_trials, cfg.num_trials):
         cfg.seed = cfg.seed + i
 
-        wandb.init(
+        wandb_run = wandb.init(
             mode=cfg.wandb.mode,
             project=cfg.wandb.project,
             entity=cfg.wandb.entity,
@@ -1015,10 +1015,12 @@ def run(cfg: DictConfig, trial: optuna.Trial | None) -> float | None:
                 "hp_tune" if trial is not None else "val",
                 *cfg.tags,
             ],
-            config=OmegaConf.to_container(cfg),
+            config={**OmegaConf.to_container(cfg, resolve=True), "provenance": provenance},
             name=cfg.get("exp_name", f"{cfg.name}-{cfg.env.name.lower()}"),
             save_code=True,
         )
+        if not online_eval:
+            write_wandb_run(run_dir, wandb_run)  # the later evaluation logs its scores there
 
         logging.info(OmegaConf.to_yaml(cfg))
 
@@ -1034,6 +1036,10 @@ def run(cfg: DictConfig, trial: optuna.Trial | None) -> float | None:
         logging.info(f"Training took {duration:.2f} seconds.")
         jnp.savez("metrics.npz", **metrics)
 
+        # JAX does not guarantee that the last debug callback ran, so the final checkpoint comes from the returned state.
+        jax.effects_barrier()
+        checkpointer.wait_until_finished()
+        checkpointer.save(ckpt_dir / FINAL_CHECKPOINT.format(seed=cfg.seed), runner_state, force=True)
         checkpointer.wait_until_finished()
 
         wandb.finish()
