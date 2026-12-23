@@ -1,8 +1,9 @@
 import functools
+import importlib.util
 import logging
 import time
-import torch
 import typing
+from pathlib import Path
 from typing import Callable
 
 import hydra
@@ -17,29 +18,6 @@ from gymnax.environments.environment import Environment, EnvParams, EnvState
 from jax import numpy as jnp
 from jax.random import PRNGKey
 from omegaconf import DictConfig, OmegaConf
-
-from pathlib import Path
-
-try:  # unified W&B logging when run from the dexhand-bench umbrella repo
-    from dexhand_bench.wandb_logger import UniversalLogger
-except ModuleNotFoundError as e:
-    if e.name != "dexhand_bench":  # installed but broken: fail instead of logging unstandardised metrics
-        raise
-    print("[INFO] dexhand_bench not installed: unified W&B metric logging disabled")
-    UniversalLogger = None
-
-
-# TEMPORARY FIX
-# --- Globally disable PyTorch 2.6 weights_only security ---
-original_load = torch.load
-
-def patched_load(*args, **kwargs):
-    # Force weights_only to False unless explicitly requested otherwise
-    if 'weights_only' not in kwargs:
-        kwargs['weights_only'] = False
-    return original_load(*args, **kwargs)
-
-torch.load = patched_load
 
 import wandb
 from src.env_utils.jax_wrappers import (
@@ -182,7 +160,7 @@ def make_eval_fn(
             length=max_episode_steps,
         )
 
-        result = {
+        return {
             "episode_return": infos["returned_episode_returns"].mean(
                 where=infos["returned_episode"]
             )
@@ -198,7 +176,6 @@ def make_eval_fn(
             ),
             "num_episodes": infos["returned_episode"].sum(),
         }
-        return result
 
     return evaluation_fn
 
@@ -748,11 +725,7 @@ def make_train_fn(
                     "returned_episode_lengths"
                 ].mean(),
             }
-            # Every DexMachina diagnostic the env forwarded, live from the
-            # TRAINING env, logged as env/* to match the panel names FastTD3
-            # produces. Previously only the two episode stats above reached
-            # wandb from this path, so the curriculum gains and all the reward
-            # breakdowns were invisible during training.
+            # What the env itself reports per step (its `extra_log_keys`), e.g. reward terms.
             _info = train_state.last_env_state.info
             _skip = {
                 "returned_episode", "returned_episode_returns",
@@ -1002,8 +975,10 @@ def run(cfg: DictConfig, trial: optuna.Trial | None) -> float | None:
         evaluate=online_eval,
     )
 
-    # INSTALL UNIVERSAL LOGGER ONCE OUTSIDE THE LOOP
-    if UniversalLogger is not None and cfg.env.type == "dexmachina":  # its metric names and tags are DexMachina's
+    if cfg.env.type == "dexmachina" and importlib.util.find_spec("dexhand_bench") is not None:
+        # The benchmark repository's logger, which gives every method's DexMachina runs the same metric names.
+        from dexhand_bench.wandb_logger import UniversalLogger
+
         UniversalLogger.install(
             algo=cfg.get("name", "reppo"),
             hand=cfg.env.hand,
