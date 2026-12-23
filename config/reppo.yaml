@@ -51,7 +51,7 @@ hyperparameters:
   # actor architecture settings (seem stable)
   use_actor_norm: true
   num_actor_layers: 3
-  actor_min_std: 0.0
+  actor_min_std: 0.1 # added to the policy's std
   use_actor_skip: False
 
   # actor & critic loss settings (seem remarkably stable)

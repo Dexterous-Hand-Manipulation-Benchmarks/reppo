@@ -102,7 +102,7 @@ class ReppoConfig(struct.PyTreeNode):
     use_critic_skip: bool = False
     use_actor_norm: bool = True
     num_actor_layers: int = 2
-    actor_min_std: float = 0.05
+    actor_min_std: float = 0.1
     use_actor_skip: bool = False
     reduce_kl: bool = True
     reverse_kl: bool = False
@@ -196,6 +196,7 @@ def make_init(
             kl_start=cfg.kl_start,
             use_norm=cfg.use_actor_norm,
             layers=cfg.num_actor_layers,
+            min_std=cfg.actor_min_std,
             use_skip=cfg.use_actor_skip,
             rngs=nnx.Rngs(model_key),
         )
@@ -207,6 +208,7 @@ def make_init(
             kl_start=cfg.kl_start,
             use_norm=cfg.use_actor_norm,
             layers=cfg.num_actor_layers,
+            min_std=cfg.actor_min_std,
             use_skip=cfg.use_actor_skip,
             rngs=nnx.Rngs(model_key),
         )
