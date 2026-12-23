@@ -559,6 +559,9 @@ def make_train_fn(
                         abs_batch_action=jnp.abs(minibatch.action).mean(),
                         reward_mean=minibatch.reward.mean(),
                         target_values=target_values.mean(),
+                        # share of targets that the categorical critic cannot represent and clips
+                        target_below_vmin=jnp.mean(target_values < cfg.vmin),
+                        target_above_vmax=jnp.mean(target_values > cfg.vmax),
                     )
 
                 def actor_loss(params):
