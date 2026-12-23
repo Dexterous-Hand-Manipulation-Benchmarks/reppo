@@ -145,7 +145,7 @@ class LogWrapper(Wrapper):
         obs, critic_obs, env_state = self.env.reset(key)
         # some wrapped envs (e.g. DexmachinaGymnaxWrapper) add extra fixed-shape
         # scalar-per-env keys into `info` on every step() call (see
-        # `extra_log_keys` / DEX_EXTRA_LOG_KEYS in dexmachina_env.py). Seed matching
+        # `extra_log_keys` in dexmachina_env.py). Seed matching
         # zero placeholders here so `state.info`'s pytree structure stays
         # identical between reset() and every subsequent step() - required
         # since `state` is carried through jax.lax.scan.
