@@ -544,6 +544,12 @@ def _genesis_init_once(seed: int, backend):
     _GENESIS_INITIALIZED = True
 
 
+def seed_global_rngs(seed: int):
+    random.seed(seed)
+    np.random.seed(seed)
+    torch.manual_seed(seed)
+
+
 def make_dexmachina_env(cfg_env, cfg_hyperparameters, eval_mode=False, num_envs=None, *, seed: int):
     """Build a DexMachina BaseEnv.
 
@@ -654,9 +660,7 @@ def make_dexmachina_env(cfg_env, cfg_hyperparameters, eval_mode=False, num_envs=
     # Building the env reseeds the global RNGs with 42 (dexmachina's curriculum; numpy also in the ADD vertex
     # sampling). Seed again, so the env's later draws from them (random start frames, randomisation) depend on the
     # run seed. REPPO's own randomness comes from JAX keys and is not affected.
-    random.seed(seed)
-    np.random.seed(seed)
-    torch.manual_seed(seed)
+    seed_global_rngs(seed)
 
     if eval_mode and getattr(env, "use_curriculum", False) and env.curriculum is not None:
         # unassisted physics, permanently -- nothing advances this curriculum

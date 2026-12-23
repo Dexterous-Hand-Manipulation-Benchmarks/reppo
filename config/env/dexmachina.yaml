@@ -61,6 +61,8 @@ actuate_object: true
 # (it is reserved for reference visualisation), so one of these envs is inert
 # and contributes a small bias -- 1/256 here.
 num_eval_envs: 1024
+# false: no evaluation during training; training itself is unchanged
+online_eval: true
 # Log per-step ADD (mean per-vertex distance to the demo pose, metres) per
 # object part. 500 verts/part matches dexmachina/eval/compute_add.py.
 log_add_metric: true

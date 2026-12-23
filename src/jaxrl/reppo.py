@@ -57,6 +57,7 @@ from src.env_utils.dexmachina_env import (
     DEX_ADD_KEY,
     DEX_ADD_THRESHOLDS,
     make_dexmachina_env,
+    seed_global_rngs,
 )
 
 from src.jaxrl import utils
@@ -369,7 +370,10 @@ def make_train_fn(
     num_seeds: int = 1,
     reward_scale: float = 1.0,
     eval_env: Environment | None = None,
+    evaluate: bool = True,
 ):
+    """With evaluate=False nothing is evaluated during training: the env is never stepped outside the rollouts and the
+    metrics have no eval/* entries. Everything else, including the random stream, is the same."""
     env_params = env_params  # or env.default_params
     env = LogWrapper(env, cfg.num_envs)
     env = ClipAction(env)
@@ -778,7 +782,7 @@ def make_train_fn(
                 norm_state = train_state.last_env_state
             else:
                 norm_state = None
-            eval_metrics = eval_fn(eval_key, policy, norm_state)
+            eval_metrics = eval_fn(eval_key, policy, norm_state) if evaluate else {}
             train_returns = {
                 "train/episode_return": train_state.last_env_state.info[
                     "returned_episode_returns"
@@ -908,16 +912,17 @@ def _get_optuna_type(trial: optuna.Trial, name, values: list):
         raise ValueError("Values must be of the same type (int, float, or str).")
 
 
-def run(cfg: DictConfig, trial: optuna.Trial | None) -> float:
+def run(cfg: DictConfig, trial: optuna.Trial | None) -> float | None:
     """
     Run a single trial of the SAC training process with hyperparameter tuning.
     Args:
         cfg (DictConfig): Configuration for the SAC training.
         trial (optuna.Trial | None): Optuna trial object for hyperparameter tuning.
     Returns:
-        float: The mean episode return from the trial.
+        float: The mean episode return from the trial, or None if the env is not evaluated during training.
     """
     sweep_metrics = []
+    online_eval = cfg.env.get("online_eval", True)
 
     if trial is not None:
         # Set hyperparameters from the trial
@@ -973,10 +978,11 @@ def run(cfg: DictConfig, trial: optuna.Trial | None) -> float:
         log_data["perf/fps"] = sps
 
         # 2. Terminal output
+        source = "eval" if online_eval else "train"
         logging.info(
             f"step={state.time_steps[0]} "
-            f"episode_return={log_data.get('eval/episode_return', 0):.3f}, "
-            f"episode_length={log_data.get('eval/episode_length', 0):.3f} sps={sps:.2f}"
+            f"{source}/episode_return={log_data[f'{source}/episode_return']:.3f}, "
+            f"{source}/episode_length={log_data[f'{source}/episode_length']:.3f} sps={sps:.2f}"
         )
 
         wandb.log(log_data, step=state.time_steps[0])
@@ -1021,24 +1027,29 @@ def run(cfg: DictConfig, trial: optuna.Trial | None) -> float:
             total_env_steps=cfg.hyperparameters.total_time_steps,
         )
 
-        # Separate, smaller evaluation env (see make_dexmachina_env(eval_mode=True)).
-        num_eval_envs = int(cfg.env.get("num_eval_envs", 256))
-        print(f"[EVAL ENV] building a separate eval env with {num_eval_envs} envs")
-        eval_env = DexmachinaGymnaxWrapper(
-            env=make_dexmachina_env(
-                cfg.env, cfg.hyperparameters, eval_mode=True, num_envs=num_eval_envs, seed=cfg.seed
-            ),
-            num_steps=cfg.hyperparameters.num_steps,
-            episode_length=cfg.env.get("max_episode_steps", None),
-            clip_obs=cfg.env.get("clip_obs", math.inf),
-            clip_actions=cfg.env.get("clip_actions", math.inf),
-            asymmetric_obs=cfg.env.get("asymmetric_obs", True),
-            # advance_curriculum=False is now the ONLY thing marking this as the
-            # eval wrapper: it gates the epoch counter and the training-side [DBG]
-            # prints. Unassisted physics and curriculum bookkeeping are handled at
-            # env construction (make_dexmachina_env eval_mode=True).
-            advance_curriculum=False,
-        )
+        if online_eval:
+            # Separate, smaller evaluation env (see make_dexmachina_env(eval_mode=True)).
+            num_eval_envs = int(cfg.env.get("num_eval_envs", 256))
+            print(f"[EVAL ENV] building a separate eval env with {num_eval_envs} envs")
+            eval_env = DexmachinaGymnaxWrapper(
+                env=make_dexmachina_env(
+                    cfg.env, cfg.hyperparameters, eval_mode=True, num_envs=num_eval_envs, seed=cfg.seed
+                ),
+                num_steps=cfg.hyperparameters.num_steps,
+                episode_length=cfg.env.get("max_episode_steps", None),
+                clip_obs=cfg.env.get("clip_obs", math.inf),
+                clip_actions=cfg.env.get("clip_actions", math.inf),
+                asymmetric_obs=cfg.env.get("asymmetric_obs", True),
+                # advance_curriculum=False is now the ONLY thing marking this as the
+                # eval wrapper: it gates the epoch counter and the training-side [DBG]
+                # prints. Unassisted physics and curriculum bookkeeping are handled at
+                # env construction (make_dexmachina_env eval_mode=True).
+                advance_curriculum=False,
+            )
+        else:
+            # The warm-up step drew from the global RNGs. Building the eval env seeds them again; without one, do it
+            # here, so that training sees the same random starts either way.
+            seed_global_rngs(cfg.seed)
 
         # Sync your reppo to match the human clip length
         cfg.hyperparameters.max_episode_steps = env.max_episode_steps
@@ -1055,6 +1066,7 @@ def run(cfg: DictConfig, trial: optuna.Trial | None) -> float:
         num_seeds=cfg.num_seeds,
         reward_scale=1.0 / cfg.env.reward_scaling,
         eval_env=eval_env,
+        evaluate=online_eval,
     )
 
     # INSTALL UNIVERSAL LOGGER ONCE OUTSIDE THE LOOP
@@ -1106,11 +1118,14 @@ def run(cfg: DictConfig, trial: optuna.Trial | None) -> float:
 
         wandb.finish()
 
-        sweep_metrics.append(metrics["eval/episode_return"])
+        if online_eval:
+            sweep_metrics.append(metrics["eval/episode_return"])
 
         with open("completed_trials.txt", "w") as f:
             f.write(str(i))
 
+    if not online_eval:
+        return None
     sweep_metrics_array = jnp.array(sweep_metrics)
     return (0.1 * sweep_metrics_array.mean() + sweep_metrics_array[:, -1].mean()).item()
 
