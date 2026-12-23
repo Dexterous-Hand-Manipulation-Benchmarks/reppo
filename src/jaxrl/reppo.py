@@ -440,9 +440,14 @@ def make_train_fn(
                 seed=act_key
             )
             next_emb, _, _, value = critic_model.forward(next_critic_obs, next_action)
-            soft_reward = (
+            # A terminated state has no next action, so its target gets no entropy term: next_obs already belongs to
+            # the next episode. Truncated rows keep it; they are left out of the critic loss.
+            terminated = done & (next_env_state.truncated == 0)
+            soft_reward = jnp.where(
+                terminated,
+                reward,
                 reward
-                - cfg.gamma * log_prob.sum(-1).squeeze() * actor_model.temperature()
+                - cfg.gamma * log_prob.sum(-1).squeeze() * actor_model.temperature(),
             )
             transition = Transition(
                 obs=obs,
