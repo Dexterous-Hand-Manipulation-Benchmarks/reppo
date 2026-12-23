@@ -259,8 +259,12 @@ class BraxGymnaxWrapper:
         )
 
 
+# The policy's actions are kept off +-1, where the tanh distribution has no density.
+MAX_ACTION = 0.999
+
+
 class ClipAction(Wrapper):
-    def __init__(self, env, low=-0.999, high=0.999):
+    def __init__(self, env, low=-MAX_ACTION, high=MAX_ACTION):
         super().__init__(env)
         self.low = low
         self.high = high
@@ -288,6 +292,10 @@ class NormalizeVecObsEnvState:
 
     def set_env_state(self, env_state):
         return self.replace(env_state=self.env_state.set_env_state(env_state))
+
+
+def normalize(obs, mean, var):
+    return (obs - mean) / jnp.sqrt(var + 1e-2)
 
 
 class NormalizeVec(Wrapper):
@@ -346,8 +354,8 @@ class NormalizeVec(Wrapper):
             info=env_state.info,
         )
         return (
-            (obs - state.mean) / jnp.sqrt(state.var + 1e-2),
-            (critic_obs - state.critic_mean) / jnp.sqrt(state.critic_var + 1e-2),
+            normalize(obs, state.mean, state.var),
+            normalize(critic_obs, state.critic_mean, state.critic_var),
             state,
         )
 
@@ -374,8 +382,8 @@ class NormalizeVec(Wrapper):
             info=env_state.info,
         )
         return (
-            (obs - state.mean) / jnp.sqrt(state.var + 1e-2),
-            (critic_obs - state.critic_mean) / jnp.sqrt(state.critic_var + 1e-2),
+            normalize(obs, state.mean, state.var),
+            normalize(critic_obs, state.critic_mean, state.critic_var),
             state,
             reward,
             done,
