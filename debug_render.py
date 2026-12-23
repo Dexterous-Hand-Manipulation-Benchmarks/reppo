@@ -40,9 +40,8 @@ from src.env_utils.jax_wrappers import (
     LogWrapper,
     ClipAction,
     NormalizeVec,
-    DexmachinaGymnaxWrapper,
-    make_dexmachina_env,
 )
+from src.env_utils.dexmachina_env import DexmachinaGymnaxWrapper, make_dexmachina_env
 from dexmachina.envs.constructors import get_common_argparser
 
 

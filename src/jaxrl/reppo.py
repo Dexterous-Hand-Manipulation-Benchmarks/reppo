@@ -49,13 +49,15 @@ from src.env_utils.jax_wrappers import (
     LogWrapper,
     MjxGymnaxWrapper,
     NormalizeVec,
+)
+from src.env_utils.dexmachina_env import (
     DexmachinaGymnaxWrapper,
     DEX_EXTRA_LOG_KEYS,
     DEX_GAIN_KEYS,
     DEX_ADD_KEY,
     DEX_ADD_THRESHOLDS,
+    make_dexmachina_env,
 )
-from src.env_utils.jax_wrappers import make_dexmachina_env
 
 from src.jaxrl import utils
 from src.networks.jax_models import (
