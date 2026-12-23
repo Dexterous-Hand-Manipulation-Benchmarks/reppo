@@ -1,0 +1,32 @@
+# REPPO's settings for a DexJoCo-X task:
+#   python src/jaxrl/reppo.py --config-name reppo_dexjoco env.worker_python=<simulator env>/bin/python seed=1000
+#
+# PLACEHOLDERS, chosen before any run, not tuned and not for reported runs: total_time_steps, num_envs, num_steps,
+# num_mini_batches, num_epochs, lmbda, num_eval.
+defaults:
+  - reppo
+  - override env: dexjoco
+  - override experiment_overrides: none
+  - _self_
+
+hyperparameters:
+  # 250 iterations of 32 envs x 1250 steps
+  total_time_steps: 10_000_000
+  num_envs: 32
+  # Longer than an episode (1200): the envs start together and stay in step, so a shorter rollout would show every env
+  # in the same part of its episode.
+  num_steps: 1250
+  # Minibatches of 500 rows, 1 gradient step per 125 env steps: as in the DexMachina runs
+  num_mini_batches: 80
+  num_epochs: 4
+  # Credit reaches back about 1 / (1 - gamma * lmbda) = 44 steps, 19 with 0.95: the reward comes only at success
+  lmbda: 0.98
+  num_bins: 301
+  # The task's discount (spec.gamma); another value is refused
+  gamma: null
+  # A success is worth 1: with the default 0.01, entropy adds more over 1/(1 - gamma) = 333 steps than a success
+  ent_start: 2.5e-4
+  # without online evaluation this only sets the number of intermediate checkpoints and logged points
+  num_eval: 10
+
+num_trials: 1

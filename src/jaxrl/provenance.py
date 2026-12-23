@@ -19,7 +19,8 @@ PROVENANCE_FILENAME = "provenance.json"
 WANDB_RUN_FILENAME = "wandb_run.json"
 
 # Repository name -> an importable module inside it. Those that are not installed are recorded as None.
-REPOS = {"reppo": "src", "dexmachina": "dexmachina", "genesis": "genesis", "dexhand_bench": "dexhand_bench"}
+REPOS = {"reppo": "src", "dexmachina": "dexmachina", "genesis": "genesis", "dexhand_bench": "dexhand_bench",
+         "dexjoco_env": "dexjoco_env"}
 PACKAGES = (
     "jax", "jaxlib", "flax", "optax", "distrax", "orbax-checkpoint", "numpy", "taichi", "genesis-world",
     "hydra-core", "wandb",
@@ -138,14 +139,17 @@ def changes_since_training(trained: dict, now: dict, repos: tuple[str, ...]) -> 
     return reasons
 
 
-def write_provenance(run_dir: Path, resolved_cfg: dict) -> dict:
-    """Writes config.json (the config as the run uses it) and provenance.json; returns the provenance record."""
+def write_provenance(run_dir: Path, resolved_cfg: dict, extra: dict | None = None) -> dict:
+    """Writes config.json (the config as the run uses it) and provenance.json; returns the provenance record.
+
+    `extra`: further entries of the record, e.g. what an env reports about itself.
+    """
     if (run_dir / CONFIG_FILENAME).exists():
         raise FileExistsError(
             f"{run_dir / CONFIG_FILENAME} exists already: another run trained in this run dir, and its checkpoints "
             "would be read with this run's config. Start the run in a new run dir."
         )
-    record = process_record(run_dir)
+    record = {**process_record(run_dir), **(extra or {})}
     (run_dir / CONFIG_FILENAME).write_text(json.dumps(resolved_cfg, indent=1) + "\n")
     (run_dir / PROVENANCE_FILENAME).write_text(json.dumps(record, indent=1) + "\n")
     return record

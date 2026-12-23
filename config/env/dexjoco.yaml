@@ -1,0 +1,19 @@
+# env/dexjoco.yaml: a DexJoCo-X task (dexjoco_env); the task fixes horizon, discount, observations and episode ends.
+type: dexjoco
+name: dexjoco
+task: "pick_bucket"
+hand: "inspire"
+# Interpreter of the simulator's own environment (dexjoco_env with its sim extra); differs per machine.
+worker_python: ???
+# "success": 1 on the step the task succeeds. "staged": potential-based shaping on top; needs another vmin and vmax.
+reward: success
+# torch device of the tensors handed to JAX; the simulators run on the CPU
+device: "cuda:0"
+# Evaluation after training, by src.jaxrl.eval_dexjoco. The number of simulators changes scores at the bit level.
+online_eval: false
+num_eval_envs: 5
+num_curve_scenes: 50
+reward_scaling: 1.0
+# A success is worth 1; the entropy term can push returns below 0 and above 1.
+vmin: -2
+vmax: 2

@@ -899,6 +899,8 @@ def run(cfg: DictConfig, trial: optuna.Trial | None) -> float | None:
         from src.env_utils.dexmachina_env import check_run_settings, make_dexmachina_env
 
         check_run_settings(cfg)
+    elif cfg.env.type == "dexjoco":
+        from src.env_utils.dexjoco_env import make_dexjoco_env
 
     try:
         with open("completed_trials.txt", "r") as f:
@@ -940,6 +942,9 @@ def run(cfg: DictConfig, trial: optuna.Trial | None) -> float | None:
             f"{source}/episode_length={log_data[f'{source}/episode_length']:.3f} sps={sps:.2f}"
         )
 
+        if cfg.env.type == "dexjoco":
+            log_data["global/env_step"] = log_data["time_step"]  # the x-axis of the later evaluation's metrics
+
         wandb.log(log_data, step=state.time_steps[0])
         
         # SAVE CHECKPOINT 
@@ -973,11 +978,16 @@ def run(cfg: DictConfig, trial: optuna.Trial | None) -> float | None:
         env = make_dexmachina_env(cfg)
         # the episode length comes from the clip
         cfg.hyperparameters.max_episode_steps = env.max_episode_steps
+    elif cfg.env.type == "dexjoco":
+        env = make_dexjoco_env(cfg)
+        cfg.hyperparameters.max_episode_steps = env.max_episode_steps
+        cfg.hyperparameters.gamma = env.gamma
     else:
         raise ValueError(f"Unknown environment type: {cfg.env.type}")
 
     # From here on the config is final, and the env's imports have set their precision flags.
-    provenance = write_provenance(run_dir, OmegaConf.to_container(cfg, resolve=True))
+    env_description = {"env": env.describe()} if cfg.env.type == "dexjoco" else {}
+    provenance = write_provenance(run_dir, OmegaConf.to_container(cfg, resolve=True), env_description)
     if cfg.env.type == "dexmachina":
         save_run_spec(ckpt_dir, env.spec, {})  # the task, for the evaluation of the checkpoints
 
@@ -993,11 +1003,11 @@ def run(cfg: DictConfig, trial: optuna.Trial | None) -> float | None:
     )
 
     # INSTALL UNIVERSAL LOGGER ONCE OUTSIDE THE LOOP
-    if UniversalLogger is not None:
+    if UniversalLogger is not None and cfg.env.type == "dexmachina":  # its metric names and tags are DexMachina's
         UniversalLogger.install(
             algo=cfg.get("name", "reppo"),
-            hand=cfg.env.get("hand", "allegro_hand"),
-            clip=cfg.env.get("clip", "box-30-230"),
+            hand=cfg.env.hand,
+            clip=cfg.env.clip,
             seed=cfg.seed,
             num_envs=cfg.hyperparameters.num_envs,
             horizon_length=cfg.hyperparameters.num_steps,
