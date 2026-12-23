@@ -501,7 +501,8 @@ def make_train_fn(
                 jnp.exp(importance_weight) * cfg.lmbda * lambda_return
                 + (1 - jnp.exp(importance_weight) * cfg.lmbda) * value
             )
-            delta = cfg.gamma * jnp.where(truncated, value, (1.0 - done) * lambda_sum)
+            # done comes first: a finished episode never bootstraps, also not when the next row is truncated.
+            delta = cfg.gamma * (1.0 - done) * jnp.where(truncated, value, lambda_sum)
             lambda_return = reward + delta
             truncated = transition.truncated
             return (
@@ -514,9 +515,7 @@ def make_train_fn(
             compute_nstep_lambda,
             (
                 batch.value[-1],
-                # The rollout end is a truncation only where the episode continues: an episode that ends on the
-                # last step gets target = reward, not a bootstrap from the next episode's first observation.
-                1.0 - batch.done[-1].astype(batch.truncated.dtype),
+                jnp.ones_like(batch.truncated[0]),
                 jnp.zeros_like(batch.importance_weight[0]),
             ),
             batch,
