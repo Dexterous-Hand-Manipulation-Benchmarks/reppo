@@ -75,6 +75,8 @@ name: "reppo"
 seed: 0
 num_seeds: 1
 tune: false
+# Lets a DexMachina run train although its score cannot be reported, e.g. a smoke run shorter than the task's budget.
+diagnostic: false
 checkpoint_dir: null
 num_trials: 10
 tags: ["experimental"]

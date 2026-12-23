@@ -235,6 +235,11 @@ def run_spec(cfg) -> EnvSpec:
     )
 
 
+def iterations_to_reach(env_steps: int, num_envs: int, num_steps: int) -> int:
+    """Rounded up: a run must not stop short of its budget."""
+    return -(-env_steps // (num_envs * num_steps))
+
+
 def check_run_settings(cfg):
     """Refuses, before Genesis starts, a run whose settings the task would ignore or contradict."""
     unknown = sorted(set(cfg.env) - ENV_CONFIG_KEYS)
@@ -245,13 +250,32 @@ def check_run_settings(cfg):
         )
     if cfg.env.reward_scaling != 1.0:
         raise ValueError(
-            f"env.reward_scaling={cfg.env.reward_scaling}: the benchmark task fixes the rewards, so it would be ignored. "
-            "Set it to 1.0."
+            f"env.reward_scaling={cfg.env.reward_scaling}: the benchmark task fixes the rewards, so it would be "
+            "ignored. Set it to 1.0."
         )
     if cfg.env.online_eval:
         raise ValueError(
             "env.online_eval=true: DexMachina is not evaluated during training. Set it to false and score the "
             "checkpoints after the run with src.jaxrl.eval_dexmachina."
+        )
+    for name in ("num_trials", "num_seeds"):
+        if cfg[name] != 1:
+            raise ValueError(
+                f"{name}={cfg[name]}: a DexMachina run is one trial with one seed, because the simulator's curriculum "
+                f"clock runs once through the budget and one simulator cannot serve several seeds. Set {name}=1 and "
+                "start one run per seed."
+            )
+    hyper = cfg.hyperparameters
+    batch = hyper.num_envs * hyper.num_steps
+    iterations = hyper.total_time_steps // batch
+    budget = run_spec(cfg).budget_env_steps
+    budget_iterations = iterations_to_reach(budget, hyper.num_envs, hyper.num_steps)
+    if iterations != budget_iterations and not cfg.diagnostic:
+        raise ValueError(
+            f"this run would train {iterations * batch} env steps ({iterations} iterations of {batch}), but the "
+            f"benchmark task's budget of {budget} is {budget_iterations * batch} ({budget_iterations} iterations), so "
+            f"its score could not be reported. Set hyperparameters.total_time_steps={budget_iterations * batch}, or "
+            "diagnostic=true for a run that is not meant to be reported."
         )
 
 

@@ -875,12 +875,6 @@ def run(cfg: DictConfig, trial: optuna.Trial | None) -> float | None:
     """
     sweep_metrics = []
     online_eval = cfg.env.get("online_eval", True)
-    if cfg.env.type == "dexmachina":
-        # Imported here: the other envs run without dexmachina and Genesis.
-        from src.env_utils.dexmachina_env import check_run_settings, make_dexmachina_env
-
-        check_run_settings(cfg)
-
     if trial is not None:
         # Set hyperparameters from the trial
         for name, values in cfg.trial_spec.items():
@@ -892,6 +886,12 @@ def run(cfg: DictConfig, trial: optuna.Trial | None) -> float | None:
                 cfg.hyperparameters[name] = sampled_value
             else:
                 raise ValueError(f"Hyperparameter {name} not found in config.")
+
+    if cfg.env.type == "dexmachina":
+        # Imported here: the other envs run without dexmachina and Genesis.
+        from src.env_utils.dexmachina_env import check_run_settings, make_dexmachina_env
+
+        check_run_settings(cfg)
 
     try:
         with open("completed_trials.txt", "r") as f:

@@ -1,0 +1,19 @@
+# REPPO's settings for dexmachina's benchmark task:
+#   python src/jaxrl/reppo.py --config-name reppo_dexmachina seed=1000 env.hand=xhand
+defaults:
+  - reppo
+  - override env: dexmachina
+  - override experiment_overrides: none
+  - _self_
+
+hyperparameters:
+  # 191 iterations of 8192 envs x 32 steps: the smallest whole number that reaches the task's budget of 50M env steps
+  total_time_steps: 50_069_504
+  num_envs: 8192
+  num_steps: 32
+  num_mini_batches: 512
+  num_bins: 301
+  # without online evaluation this only sets the number of intermediate checkpoints and logged points
+  num_eval: 16
+
+num_trials: 1
