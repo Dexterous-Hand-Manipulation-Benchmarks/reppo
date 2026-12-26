@@ -84,6 +84,7 @@ class ReppoConfig(struct.PyTreeNode):
     eval_interval: int = 10
     num_eval: int = 25
     max_episode_steps: int = 1000
+    obs_norm_eps: float = 1e-2
     critic_hidden_dim: int = 512
     actor_hidden_dim: int = 512
     vmin: int = -100
@@ -324,7 +325,7 @@ def make_train_fn(
     env = ClipAction(env)
     # env = VecEnv(env, cfg.num_envs)
     if cfg.normalize_env:
-        env = NormalizeVec(env)
+        env = NormalizeVec(env, cfg.obs_norm_eps)
 
     eval_fn = make_eval_fn(env, cfg.max_episode_steps, reward_scale=reward_scale)
     action_size_target = (

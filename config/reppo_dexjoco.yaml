@@ -26,6 +26,9 @@ hyperparameters:
   gamma: null
   # A success is worth 1: with the default 0.01, entropy adds more over 1/(1 - gamma) = 333 steps than a success
   ent_start: 2.5e-4
+  # Object positions vary by about 1 cm: with the default 1e-2 the policy would hardly see them. 1e-4 still damps the
+  # simulator's noise in the resting objects' velocities.
+  obs_norm_eps: 1e-4
   # without online evaluation this only sets the number of intermediate checkpoints and logged points
   num_eval: 10
 

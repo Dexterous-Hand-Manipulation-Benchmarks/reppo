@@ -294,13 +294,14 @@ class NormalizeVecObsEnvState:
         return self.replace(env_state=self.env_state.set_env_state(env_state))
 
 
-def normalize(obs, mean, var):
-    return (obs - mean) / jnp.sqrt(var + 1e-2)
+def normalize(obs, mean, var, eps):
+    return (obs - mean) / jnp.sqrt(var + eps)
 
 
 class NormalizeVec(Wrapper):
-    def __init__(self, env):
+    def __init__(self, env, eps):
         super().__init__(env)
+        self.eps = eps
 
     def _init_state(self, key):
         obs, critic_obs, env_state = self.env.reset(key)
@@ -354,8 +355,8 @@ class NormalizeVec(Wrapper):
             info=env_state.info,
         )
         return (
-            normalize(obs, state.mean, state.var),
-            normalize(critic_obs, state.critic_mean, state.critic_var),
+            normalize(obs, state.mean, state.var, self.eps),
+            normalize(critic_obs, state.critic_mean, state.critic_var, self.eps),
             state,
         )
 
@@ -382,8 +383,8 @@ class NormalizeVec(Wrapper):
             info=env_state.info,
         )
         return (
-            normalize(obs, state.mean, state.var),
-            normalize(critic_obs, state.critic_mean, state.critic_var),
+            normalize(obs, state.mean, state.var, self.eps),
+            normalize(critic_obs, state.critic_mean, state.critic_var, self.eps),
             state,
             reward,
             done,

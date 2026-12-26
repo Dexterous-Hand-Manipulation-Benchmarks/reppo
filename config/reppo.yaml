@@ -8,6 +8,9 @@ hyperparameters:
   # env and run settings (mostly don't touch)
   total_time_steps: 50_000_000
   normalize_env: true
+  # Added to the variance: observations with a std well below its root (0.1) stay small. The PyTorch trainer does not read
+  # it: its normaliser adds 0.01 to the std.
+  obs_norm_eps: 1e-2
   max_episode_steps: 1000
   eval_interval: 2
   num_eval: 20

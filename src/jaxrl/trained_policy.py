@@ -21,6 +21,7 @@ class Checkpoint(NamedTuple):
     actor: SACActorNetworks
     obs_mean: jax.Array | None  # None: the run did not normalise observations
     obs_var: jax.Array | None
+    obs_norm_eps: float
     env_steps: int
     iteration: int
 
@@ -62,6 +63,7 @@ def load_checkpoint(path: Path, hyperparameters: dict) -> Checkpoint:
         actor=nnx.merge(graphdef, params),
         obs_mean=statistics["mean"],
         obs_var=statistics["var"],
+        obs_norm_eps=hyperparameters["obs_norm_eps"],
         env_steps=int(state["time_steps"]),
         iteration=int(state["iteration"]),
     )
@@ -78,7 +80,7 @@ def deterministic_policy(checkpoint: Checkpoint) -> Callable[[torch.Tensor], tor
     @jax.jit
     def act(params, obs):
         if checkpoint.obs_mean is not None:
-            obs = normalize(obs, checkpoint.obs_mean, checkpoint.obs_var)
+            obs = normalize(obs, checkpoint.obs_mean, checkpoint.obs_var, checkpoint.obs_norm_eps)
         return jnp.clip(nnx.merge(graphdef, params).det_action(obs), -MAX_ACTION, MAX_ACTION)
 
     def policy(obs: torch.Tensor) -> torch.Tensor:
